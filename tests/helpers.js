@@ -6,9 +6,74 @@ const vm = require('node:vm');
 const ROOT = path.join(__dirname, '..');
 const INDEX_PATH = path.join(ROOT, 'index.html');
 const MIGRATIONS_DIR = path.join(ROOT, 'supabase', 'migrations');
+const APP_JS = path.join(ROOT, 'js', 'app.js');
+const SECURITY_JS = path.join(ROOT, 'js', 'security.js');
 
 function readIndex() {
   return fs.readFileSync(INDEX_PATH, 'utf8');
+}
+
+function readApp() {
+  return fs.readFileSync(APP_JS, 'utf8');
+}
+
+/** index.html plus all first-party JS – used for "the frontend must (not) contain X" checks. */
+function readFrontendSource() {
+  const jsDir = path.join(ROOT, 'js');
+  const js = fs.readdirSync(jsDir).filter(f => f.endsWith('.js')).map(f => fs.readFileSync(path.join(jsDir, f), 'utf8'));
+  return [readIndex(), ...js].join('\n');
+}
+
+/** Local (same-origin) asset paths referenced by src= / href= in the html. */
+function localAssetRefs(html) {
+  const out = new Set();
+  const re = /\b(?:src|href)="([^"]+)"/g;
+  let m;
+  while ((m = re.exec(html))) {
+    const ref = m[1];
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref) || ref === '') continue;
+    out.add(ref.split(/[?#]/)[0]);
+  }
+  return [...out];
+}
+
+/* ---------------- Tiny static file server (smoke + browser tests) ---------------- */
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon'
+};
+
+function startStaticServer() {
+  const http = require('node:http');
+  const server = http.createServer((req, res) => {
+    let rel;
+    try {
+      rel = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    } catch (e) {
+      res.writeHead(400).end();
+      return;
+    }
+    if (rel.endsWith('/')) rel += 'index.html';
+    const file = path.normalize(path.join(ROOT, rel));
+    const blocked = !file.startsWith(ROOT + path.sep) || /[\\/](node_modules|\.git)([\\/]|$)/.test(file.slice(ROOT.length));
+    if (blocked || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+      res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
+      return;
+    }
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise(resolve => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({ server, origin: `http://127.0.0.1:${port}`, close: () => new Promise(r => server.close(r)) });
+    });
+  });
 }
 
 /** Returns [{ attrs, code }] for every <script> element without a src attribute. */
@@ -53,10 +118,11 @@ function makeElement(id) {
       },
       contains: c => classes.has(c)
     },
+    children: [],
     focus() {},
     select() {},
     setSelectionRange() {},
-    appendChild() {},
+    appendChild(child) { this.children.push(child); },
     removeChild() {},
     addEventListener() {},
     querySelectorAll: () => [],
@@ -134,14 +200,18 @@ function makeFakeSupabase(opts = {}) {
   return client;
 }
 
-/** Boots the app script from index.html inside a vm context. */
+/** Boots js/security.js + js/app.js (as referenced by index.html) inside a vm context. */
 function bootApp({ supabase, localStorageSeed = {}, confirmAnswer = true } = {}) {
   const html = readIndex();
-  const scripts = extractInlineScripts(html);
-  const appScript = scripts.find(s => s.code.includes('DEFAULT_STATE'));
-  if (!appScript) throw new Error('app script not found');
+  for (const src of ['js/security.js', 'js/app.js']) {
+    if (!html.includes(`<script src="${src}"></script>`)) throw new Error(`index.html does not load ${src}`);
+  }
+  const securityCode = fs.readFileSync(SECURITY_JS, 'utf8');
+  const appCode = readApp();
 
   const elements = new Map();
+  const created = [];
+  const docListeners = {};
   const store = new Map(Object.entries(localStorageSeed));
   const toasts = [];
   const body = makeElement('body');
@@ -154,8 +224,15 @@ function bootApp({ supabase, localStorageSeed = {}, confirmAnswer = true } = {})
     },
     querySelectorAll: () => [],
     querySelector: () => null,
-    createElement: tag => makeElement(tag),
-    execCommand() {}
+    createElement: tag => {
+      const el = makeElement(tag);
+      created.push(el);
+      return el;
+    },
+    execCommand() {},
+    addEventListener(type, fn) {
+      (docListeners[type] = docListeners[type] || []).push(fn);
+    }
   };
 
   const fakeClient = supabase || makeFakeSupabase();
@@ -167,6 +244,7 @@ function bootApp({ supabase, localStorageSeed = {}, confirmAnswer = true } = {})
     Date,
     Math,
     JSON,
+    URL,
     document,
     navigator: { userAgent: 'node-test', clipboard: { writeText: () => Promise.resolve() } },
     localStorage: {
@@ -187,9 +265,10 @@ function bootApp({ supabase, localStorageSeed = {}, confirmAnswer = true } = {})
     set(v) { toasts.push(v); }
   });
 
-  new vm.Script(appScript.code, { filename: 'index.html#app' }).runInContext(ctx);
+  new vm.Script(securityCode, { filename: 'js/security.js' }).runInContext(ctx);
+  new vm.Script(appCode, { filename: 'js/app.js' }).runInContext(ctx);
   const evalIn = code => new vm.Script(code).runInContext(ctx);
-  return { ctx, evalIn, document, store, toasts, client: fakeClient };
+  return { ctx, evalIn, document, store, toasts, client: fakeClient, docListeners, elements, created };
 }
 
 const flush = async (n = 5) => {
@@ -199,6 +278,10 @@ const flush = async (n = 5) => {
 module.exports = {
   ROOT,
   readIndex,
+  readApp,
+  readFrontendSource,
+  localAssetRefs,
+  startStaticServer,
   extractInlineScripts,
   findSecureMigration,
   makeFakeSupabase,
