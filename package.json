@@ -1,0 +1,9 @@
+{
+  "name": "blackteam",
+  "version": "1.0.0",
+  "private": true,
+  "description": "BLACK TEAM 影視團隊服事排班系統 (static page) – checks only",
+  "scripts": {
+    "test": "node --test \"tests/*.test.js\""
+  }
+}
